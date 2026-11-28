@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>When Better Retrieval Misleads the LLM</title>
+<!-- Source of report.pdf. Build from the repo root:
+     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-pdf-header-footer \
+       --print-to-pdf=report/report.pdf report/report.html -->
+
+<style>
+  @page { size: A4; margin: 18mm 17mm 18mm 17mm; }
+  :root { --ink: #1a1a1a; --muted: #555; --rule: #bbb; --head: #f2f2f2; }
+  body { font-family: "Charter", "Georgia", "Times New Roman", serif; font-size: 10.4pt; line-height: 1.42;
+         color: var(--ink); background: #fff; max-width: 176mm; margin: 0 auto; }
+  h1 { font-size: 19pt; line-height: 1.2; margin: 0 0 4pt; text-align: center; }
+  .authors { text-align: center; margin: 0 0 2pt; }
+  .affil { text-align: center; color: var(--muted); font-size: 9.5pt; margin: 0 0 12pt; }
+  h2 { font-size: 12.5pt; margin: 14pt 0 4pt; break-after: avoid; }
+  h3 { font-size: 10.8pt; margin: 10pt 0 3pt; break-after: avoid; }
+  p { margin: 0 0 6pt; text-align: justify; hyphens: auto; }
+  .abstract { margin: 0 8mm 10pt; font-size: 9.8pt; }
+  .abstract p { margin-bottom: 4pt; }
+  ul, ol { margin: 0 0 6pt; padding-left: 16pt; }
+  li { margin-bottom: 2pt; }
+  code { font-family: "Menlo", "Consolas", monospace; font-size: 8.6pt; }
+  .formula { text-align: center; margin: 4pt 0 7pt; font-style: italic; }
+  table { border-collapse: collapse; width: 100%; font-size: 8.7pt; margin: 4pt 0 2pt; break-inside: avoid; }
+  th, td { border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); padding: 2.5pt 4pt; text-align: right; vertical-align: top; }
+  th { background: var(--head); font-weight: 600; }
+  th:first-child, td:first-child, td.l, th.l { text-align: left; }
+  tr.sep td { border-top: 1.5px solid #777; }
+  .cap { font-size: 9pt; color: var(--muted); margin: 2pt 0 10pt; text-align: left; }
+  figure { margin: 6pt 0 10pt; break-inside: avoid; text-align: center; }
+  figure img { max-width: 100%; }
+  figure.half img { max-width: 62%; }
+  figcaption { font-size: 9pt; color: var(--muted); text-align: left; margin-top: 3pt; }
+  .tablebox { break-inside: avoid; }
+  b.num { font-weight: 600; }
+  .refs li { font-size: 9.2pt; }
+</style>
+</head>
+<body>
+
+<h1>When Better Retrieval Misleads the LLM:<br>Distractors in Query Expansion, Reranking and Filtering for RAG</h1>
+<p class="authors">Kalp Chaniyara &nbsp;·&nbsp; Zeel Dadhaniya</p>
+<p class="affil">IT550 Information Retrieval, Dhirubhai Ambani University (DA-IICT) · Prof. Sandip Modha · November 2026<br>
+Code and results: <code>github.com/Kalp-Chaniyara/ir-project</code></p>
+
+<div class="abstract">
+<p><b>Abstract.</b> In retrieval-augmented generation (RAG) the language model reads every retrieved passage, and
+some irrelevant passages are <i>distractors</i>: on topic, without the answer, and able to push the model into a
+wrong answer. Standard metrics such as nDCG score all irrelevant passages as zero and cannot see this. Following
+Trappolini et al. (EACL 2026), we measure how distracting each passage is and use UDCG, a metric that penalises
+distractors. On 300 Natural Questions with BM25 over Wikipedia and Llama-3.2-3B-Instruct, we ask whether two common
+retrieval improvements, Query2Doc query expansion and cross-encoder reranking, bring more distractors into the
+context, and whether a training-free answer-agreement filter removes them. Both improvements make the irrelevant
+passages that remain clearly more distracting (mean distracting effect 0.68 → 0.79 with expansion, 0.78 with
+reranking, 0.82 with both; all p &lt; 10<sup>−11</sup>), and reranking replaces abstentions with wrong answers. Because
+expansion also brings in many more relevant passages, its net effect on accuracy is still positive (29.3% → 41.7%
+correct). The filter does not help: it drops harmless passages and keeps the most distracting ones. We reproduce
+BM25 retrieval within 0.05 points of Pyserini's published numbers, and the paper's finding that UDCG predicts answer
+correctness better than nDCG (Spearman 0.509 vs 0.464, paper 0.536 vs 0.458) when correlations are pooled over
+contexts, though not when they are averaged per question.</p>
+</div>
+
+<h2>1. Introduction</h2>
+<p>Ask a RAG system <i>who won the 2011 cricket world cup</i>. A retrieved recipe is harmless: the model ignores
+it. A passage about the 2007 final is not: it is on topic, does not contain the answer, and a small model may answer
+"Australia" from it. nDCG gives both passages the same score of zero, so a pipeline change can raise nDCG while the
+context becomes more misleading.</p>
+<p>Two popular ways to improve retrieval could do exactly this. <b>Query2Doc</b> (Wang et al., 2023) asks an LLM to
+write a pseudo-passage that answers the question and searches with it; a small LLM may write about World Cup finals in
+general and pull in passages about other finals. <b>Cross-encoder reranking</b> puts the most topically similar
+passages first, and Amiraz et al. (2025) showed that with a dense retriever this raises the distracting effect of the
+top passages. Trappolini et al. (2026) proposed <b>UDCG</b>, which scores each passage by how the LLM actually uses
+it, and showed it predicts answer quality better than nDCG. Nobody has checked what LLM query expansion does to
+distractors, or whether nDCG and UDCG disagree about which pipeline is better. Our research questions:</p>
+<ol>
+  <li><b>RQ1</b>: Does Query2Doc raise the distracting effect of the top 5 passages, even when nDCG goes up?</li>
+  <li><b>RQ2</b>: Does cross-encoder reranking of BM25 results raise it too, as Amiraz et al. found for dense retrieval?</li>
+  <li><b>RQ3</b>: Which metric, nDCG or UDCG, better predicts whether the RAG answer is correct (the paper's main claim)?</li>
+  <li><b>RQ4</b>: Does a training-free answer-agreement filter remove distractors and improve accuracy?</li>
+</ol>
+
+<h2>2. Related work</h2>
+<p>Cuconasu et al. (SIGIR 2024) showed that on-topic passages without the answer hurt RAG accuracy while random
+passages do not, but gave no per-passage score. Amiraz et al. (ACL 2025) defined the <b>distracting effect</b> (DE) of a
+passage as the probability that the LLM does <i>not</i> abstain when given only that passage, and found that reranking
+an E5 dense retriever's results raises the average DE of the top positions; they did not test BM25 or query
+expansion. Trappolini et al. (EACL 2026) turned per-passage utilities into UDCG and showed on five QA datasets and six
+LLMs that it correlates better with answer correctness than nDCG, MRR or precision, for one fixed dense retriever. Our
+reranking result partly repeats Amiraz et al. on a sparse retriever; the query-expansion result, the pipeline
+comparison under nDCG and UDCG, and the filter are new.</p>
+
+<h2>3. Method</h2>
+<h3>3.1 Pipelines</h3>
+<p>Every pipeline gives the LLM exactly k = 5 passages, so only the choice of passages changes.
+<b>S1</b>: BM25 top 5 (the baseline). <b>S2</b>: Query2Doc, then BM25 top 5; the query is the question repeated five
+times followed by the LLM's pseudo-passage (median 97 words). <b>S3</b>: BM25 top 50, reranked by a cross-encoder, top 5.
+<b>S4</b>: Query2Doc, BM25 top 50, cross-encoder, top 5. Each of S1–S4 is also run with our filter (<b>S1F–S4F</b>).
+The <b>Oracle</b> is S4 with every irrelevant passage removed using the gold answers: an upper bound, not a real system.</p>
+
+<h3>3.2 Distracting effect and UDCG</h3>
+<p>For each question–passage pair we give the LLM the question and that one passage with the paper's exact system
+prompt ("…If none of the documents contain the answer, please respond with NO-RESPONSE…") and read
+<i>P</i><sub>nr</sub>, the probability that the first generated token is the first token of NO-RESPONSE. A relevant
+passage gets utility <i>u</i> = 1 − <i>P</i><sub>nr</sub>; an irrelevant passage gets <i>u</i> = −(1 − <i>P</i><sub>nr</sub>),
+and DE = 1 − <i>P</i><sub>nr</sub> is its distracting effect. An irrelevant passage with DE &gt; 0.8 is a <b>hard
+distractor</b> (the threshold of Amiraz et al.). For a context <i>C</i> of <i>k</i> passages,</p>
+<p class="formula">UDCG(q, C) = σ( (1/k) Σ<sub>relevant</sub> u + (γ/k) Σ<sub>irrelevant</sub> u ), &nbsp; γ = 1/3,</p>
+<p>so irrelevant passages count one third as much. The same greedy generation also gives the short single-passage
+answer used by the filter, so the filter costs no extra LLM calls.</p>
+
+<h3>3.3 The answer-agreement distractor filter</h3>
+<p>For a context, (1) collect the five single-passage answers; (2) ignore NO-RESPONSE answers and normalise the rest
+(lowercase, strip punctuation and articles); (3) take the most common answer, breaking ties by the highest-ranked
+passage; (4) keep only the passages whose answer matches it, or the whole context if every passage abstained;
+(5) let the LLM answer from the kept passages. The filter never sees the gold answer.</p>
+
+<h3>3.4 Labels and metrics</h3>
+<p>A passage is <b>relevant</b> if it contains a gold answer string (Pyserini's DPR <code>has_answers</code> check).
+We report Hit@5, Precision@5, MRR and nDCG@5; for nDCG the ideal list is built from all relevant passages found for the
+question in any pipeline's top 50, so every pipeline shares one denominator. An answer is <b>abstain</b> if it contains
+NO-RESPONSE, <b>correct</b> if the normalised answer contains a normalised gold answer and the context holds at least one
+relevant passage (the paper's rule, so the model cannot score from memory), and <b>wrong</b> otherwise. We compare
+pipelines with McNemar's exact test on per-question correctness and the Wilcoxon signed-rank test on per-question
+metric values.</p>
+
+<h2>4. Experimental setup</h2>
+<p><b>Data.</b> Natural Questions open test set (3,610 questions, Kwiatkowski et al., 2019). All LLM experiments use
+300 questions sampled with seed 42. <b>Corpus and BM25.</b> DPR Wikipedia (21,015,324 passages of 100 words) through
+Pyserini's prebuilt <code>wikipedia-dpr-100w</code> index with default BM25 (k1 = 0.9, b = 0.4). <b>Reranker.</b>
+<code>cross-encoder/ms-marco-MiniLM-L-6-v2</code> over the BM25 top 50. <b>LLM.</b> Llama-3.2-3B-Instruct (ungated
+copy <code>unsloth/Llama-3.2-3B-Instruct</code>), fp16, greedy decoding, on an Apple M-series laptop (MPS). It is the
+smallest of the paper's six models, so our Baseline B compares directly with one of its rows. Everything runs
+locally; no paid API. <b>Scale.</b> 3,686 question–passage pairs scored, 2,700 RAG answers (nine setups × 300), plus
+1,000 pairs and 2,000 answers for Baseline B. <b>Deviations from the paper.</b> BM25 instead of BGE-large, string-match
+labels instead of LLM judges (Claude for relevance, Gemini for correctness), and a sample of 200 questions for Baseline B.</p>
+
+<h2>5. Results</h2>
+<h3>5.1 Baseline A: BM25 retrieval on NQ-open</h3>
+<div class="tablebox">
+<table>
+  <tr><th>Source</th><th>Top-20</th><th>Top-100</th></tr>
+  <tr><td>Original DPR paper (Karpukhin et al., 2020)</td><td>59.1</td><td>73.7</td></tr>
+  <tr><td>Pyserini documented replication</td><td>62.99</td><td>78.23</td></tr>
+  <tr><td><b>Ours</b> (all 3,610 questions)</td><td><b>62.94</b></td><td><b>78.25</b></td></tr>
+</table>
+<p class="cap">Table 1. Answer recall of BM25 on NQ-open test. We are within 0.05 points of Pyserini; the gap to the
+DPR paper comes from implementation details documented by Ma et al. (2021). This confirms that the index, topics and
+answer matching are set up correctly.</p>
+</div>
+
+<h3>5.2 Retrieval quality and distraction (RQ1, RQ2)</h3>
+<div class="tablebox">
+<table>
+  <tr><th>Setup</th><th>Hit@5</th><th>P@5</th><th>MRR</th><th>nDCG@5</th><th>irrel./q</th><th>mean DE</th><th>hard/q</th><th>total DE/q</th><th>UDCG</th></tr>
+  <tr><td>S1 BM25</td><td>45.0</td><td>17.3</td><td>0.302</td><td>0.207</td><td>4.14</td><td>0.682</td><td>2.28</td><td>2.77</td><td>0.495</td></tr>
+  <tr><td>S2 Query2Doc + BM25</td><td>69.3</td><td>37.9</td><td>0.567</td><td>0.447</td><td>3.11</td><td>0.792</td><td>2.11</td><td>2.39</td><td>0.547</td></tr>
+  <tr><td>S3 BM25 + reranker</td><td>63.3</td><td>27.3</td><td>0.494</td><td>0.354</td><td>3.64</td><td>0.777</td><td>2.43</td><td>2.78</td><td>0.517</td></tr>
+  <tr><td>S4 Query2Doc + BM25 + reranker</td><td>71.7</td><td>35.3</td><td>0.574</td><td>0.442</td><td>3.23</td><td>0.823</td><td>2.36</td><td>2.62</td><td>0.539</td></tr>
+  <tr class="sep"><td>S1F BM25 + filter</td><td>31.7</td><td>27.9</td><td>–</td><td>–</td><td>1.39</td><td>0.864</td><td>0.90</td><td>1.00</td><td>0.513</td></tr>
+  <tr><td>S2F Query2Doc + BM25 + filter</td><td>56.7</td><td>50.7</td><td>–</td><td>–</td><td>1.05</td><td>0.913</td><td>0.81</td><td>0.86</td><td>0.579</td></tr>
+  <tr><td>S3F BM25 + reranker + filter</td><td>42.7</td><td>38.1</td><td>–</td><td>–</td><td>1.10</td><td>0.924</td><td>0.88</td><td>0.92</td><td>0.540</td></tr>
+  <tr><td>S4F all + filter</td><td>52.3</td><td>47.1</td><td>–</td><td>–</td><td>1.02</td><td>0.940</td><td>0.85</td><td>0.88</td><td>0.568</td></tr>
+  <tr class="sep"><td>Oracle (S4, gold-filtered)</td><td>71.7</td><td>71.7</td><td>–</td><td>–</td><td>0.00</td><td>–</td><td>0.00</td><td>0.00</td><td>0.659</td></tr>
+</table>
+<p class="cap">Table 2. Retrieval and distraction over 300 questions. Hit@5 and P@5 in %. "mean DE" is over irrelevant
+passages only; "hard/q" counts irrelevant passages with DE &gt; 0.8 per question; "total DE/q" sums DE over a question's
+irrelevant passages. Filtered contexts hold fewer than 5 passages (1.9–2.3 on average), so rank metrics are not shown for them.</p>
+</div>
+
+<figure>
+  <img src="../figures/fig1_distraction.png" alt="Histograms of DE per pipeline">
+  <figcaption>Figure 1. Distracting effect of the irrelevant passages each pipeline puts in the top 5. Every
+  improvement shifts mass to DE ≈ 1: the share of hard distractors among irrelevant passages rises from 55% (BM25) to
+  68% (Query2Doc), 67% (reranker) and 73% (both).</figcaption>
+</figure>
+
+<p><b>RQ1 (query expansion).</b> Query2Doc more than doubles nDCG@5 (0.207 → 0.447) and raises UDCG (0.495 → 0.547;
+both p &lt; 10<sup>−16</sup>, Wilcoxon). It also makes the irrelevant passages it keeps clearly more distracting: per
+question, the mean DE of irrelevant passages rises from 0.68 to 0.79 (paired Wilcoxon over the 263 questions with
+irrelevant passages in both setups, p = 7.5 × 10<sup>−15</sup>). In other words, expansion swaps harmless noise for
+distractors. But it also replaces about one irrelevant passage per question with a relevant one (4.14 → 3.11), so the
+number of hard distractors per question does not change significantly (2.28 → 2.11, p = 0.07) and total distraction per
+question falls (2.77 → 2.39, p &lt; 10<sup>−4</sup>). The answer to RQ1 is therefore <i>yes per passage, no per
+context</i>: the distractors get stronger, but there are fewer irrelevant passages overall. The case we were looking
+for, nDCG the same or higher but UDCG lower than BM25, happens for 79 of 300 questions; in 4 of them the answer flips from correct (S1) to not
+correct (S2).</p>
+
+<p><b>RQ2 (reranking).</b> Reranking BM25's top 50 raises nDCG@5 (0.207 → 0.354) and mean DE (0.69 → 0.78, paired
+p = 3.2 × 10<sup>−12</sup>), while total distraction per question stays the same (2.77 → 2.78, p = 0.69) and hard
+distractors per question rise slightly (2.28 → 2.43, p = 0.06). This reproduces the direction Amiraz et al. found for
+dense retrieval, now on BM25. Combining both (S4) gives the highest mean DE of all, 0.82.</p>
+
+<h3>5.3 RAG answers (RQ1, RQ2, RQ4)</h3>
+<div class="tablebox">
+<table>
+  <tr><th>Setup</th><th>Correct %</th><th>Abstain %</th><th>Wrong %</th><th class="l">McNemar p (vs)</th></tr>
+  <tr><td>S1 BM25</td><td>29.3</td><td>27.0</td><td>43.7</td><td class="l">–</td></tr>
+  <tr><td>S2 Query2Doc + BM25</td><td>41.7</td><td>15.3</td><td>43.0</td><td class="l">&lt; 0.001 (S1)</td></tr>
+  <tr><td>S3 BM25 + reranker</td><td>36.0</td><td>13.7</td><td>50.3</td><td class="l">0.011 (S1)</td></tr>
+  <tr><td>S4 Query2Doc + BM25 + reranker</td><td><b>44.0</b></td><td>10.0</td><td>46.0</td><td class="l">&lt; 0.001 (S1)</td></tr>
+  <tr class="sep"><td>S1F BM25 + filter</td><td>24.3</td><td>9.7</td><td>66.0</td><td class="l">0.024 (S1)</td></tr>
+  <tr><td>S2F Query2Doc + BM25 + filter</td><td>42.3</td><td>6.7</td><td>51.0</td><td class="l">0.87 (S2)</td></tr>
+  <tr><td>S3F BM25 + reranker + filter</td><td>33.3</td><td>5.7</td><td>61.0</td><td class="l">0.23 (S3)</td></tr>
+  <tr><td>S4F all + filter</td><td>42.3</td><td>3.7</td><td>54.0</td><td class="l">0.47 (S4)</td></tr>
+  <tr class="sep"><td>Oracle (S4, gold-filtered)</td><td>52.0</td><td>31.3</td><td>16.7</td><td class="l">&lt; 0.001 (S1)</td></tr>
+</table>
+<p class="cap">Table 3. Answer outcomes on 300 questions. Each filtered setup is tested against its unfiltered version.</p>
+</div>
+
+<figure>
+  <img src="../figures/fig3_outcomes.png" alt="Answer outcome per setup" style="max-width:78%">
+  <figcaption>Figure 2. Answer outcome per setup (% of questions).</figcaption>
+</figure>
+
+<p>All three retrieval improvements raise accuracy significantly, S4 the most (29.3% → 44.0%). The cost shows up in
+abstention: it falls from 27.0% (S1) to 10.0% (S4). With reranking alone the extra answers are mostly wrong: correct
+rises by 6.7 points and wrong rises by 6.7. The model abstains when the context is useless and noise is harmless, but
+answers when the context is full of strong distractors, which is what DE measures. The oracle shows how much is lost to
+irrelevant passages: removing them cuts wrong answers from 46.0% to 16.7% and raises correct to 52.0%.</p>
+
+<p><b>RQ4 (filter).</b> The filter does not improve accuracy on any pipeline (S2F, S3F, S4F: p = 0.87, 0.23, 0.47) and
+significantly hurts plain BM25 (S1F 24.3% vs 29.3%, p = 0.024). It does remove irrelevant passages (4.14 → 1.39 per
+question for S1) and raises precision and UDCG, but Table 2 shows why it fails: the irrelevant passages it keeps have
+mean DE 0.86–0.94, higher than before filtering. The filter keeps passages that produce an answer and drops passages
+that produce NO-RESPONSE, and producing an answer is exactly what a high DE means. So it removes the harmless noise
+and keeps the strongest distractors. It also drops relevant passages (Hit@5 for S4 falls from 71.7% to 52.3%) and
+nearly removes abstention (S4F 3.7%). In 521 of 1,200 filter decisions (43%) the five single-passage answers had no
+majority and the tie was broken by rank, which keeps only the top passage (541 contexts kept a single passage).</p>
+
+<h3>5.4 Baseline B: does UDCG predict answer correctness? (RQ3)</h3>
+<p>We repeat the paper's correlation experiment on its own NQ data (from the authors' repository). For 200 questions
+we build 10 contexts of 5 passages from each question's 25 candidates (5 contexts with at least one relevant passage,
+5 with none), answer each with Llama-3.2-3B, label the outcome (correct = 2, abstain = 1, wrong = 0) and compute
+Spearman's ρ between each metric and the outcome. First we check our <i>P</i><sub>nr</sub> against the paper's values for
+the same model on 1,000 question–passage pairs: Spearman 0.947, Pearson 0.906, mean absolute difference 0.073, and the
+two agree on which passages are hard distractors 90.3% of the time. The small differences are expected from fp16 on
+Apple MPS versus the authors' GPU setup. In contexts without any relevant passage the model answered (wrongly) 76% of
+the time and abstained only 24%.</p>
+
+<div class="tablebox">
+<table>
+  <tr><th>Metric</th><th>Ours, pooled (2,000 contexts)</th><th>Ours, per question (173 q)</th><th>Paper (Table 3)</th></tr>
+  <tr><td>nDCG</td><td>0.464</td><td>0.535</td><td>0.458</td></tr>
+  <tr><td>MRR</td><td>0.465</td><td><b>0.541</b></td><td>0.452</td></tr>
+  <tr><td>Precision</td><td>0.444</td><td>0.536</td><td>0.482</td></tr>
+  <tr><td>Hits</td><td>0.442</td><td>0.529</td><td>0.411</td></tr>
+  <tr><td>UDCG</td><td><b>0.509</b></td><td>0.524</td><td><b>0.536</b></td></tr>
+</table>
+<p class="cap">Table 4. Spearman correlation between each metric and the answer outcome (Llama-3.2-3B, NQ). Per question:
+mean over the 173 questions whose 10 contexts do not all get the same outcome (27 skipped).</p>
+</div>
+
+<figure class="half">
+  <img src="../figures/fig4_correlation.png" alt="Correlation of each metric with answer outcome">
+  <figcaption>Figure 3. Table 4 as a chart: ours (pooled and per question) next to the paper.</figcaption>
+</figure>
+
+<p>The paper does not say whether it pools contexts or averages per question, and its repository does not include
+the correlation code. It reports results over "query-context examples", which suggests pooling. Pooled, our numbers
+are close to the paper's for all four standard metrics (within 0.04), which do not depend on our UDCG implementation
+at all, and UDCG is best (0.509 vs 0.464 for nDCG; paper 0.536 vs 0.458). We therefore take pooling as the main result.
+Averaged per question, all five metrics fall within 0.02 of each other and MRR is best, so the paper's claim does not
+hold under that choice. The honest summary: UDCG predicts correctness better than nDCG <i>across</i> questions and
+contexts, but within a single question's ten contexts it is no better than the standard metrics.</p>
+
+<figure class="half">
+  <img src="../figures/fig2_ndcg_vs_udcg.png" alt="nDCG vs UDCG scatter">
+  <figcaption>Figure 4. nDCG@5 against UDCG for the 1,200 contexts of S1–S4, coloured by answer outcome. At the same
+  nDCG, wrong answers tend to sit lower on UDCG; contexts with nDCG = 1 still span UDCG 0.48–0.73.</figcaption>
+</figure>
+
+<h2>6. Examples</h2>
+<p>The full list is in <code>results/examples.md</code>. <b>Expansion brought in distractors.</b> For <i>who won an
+Oscar for Schindler's List</i>, S1 answers "Steven Spielberg" (correct, nDCG 0.38). With Query2Doc, nDCG rises to 0.83
+with four relevant passages in the context, yet the model answers "Liam Neeson". Read one at a time, these passages already lead it to
+actors ("Liam Neeson", "Ben Kingsley"), so the better context gave the model passages it misreads. For <i>who wrote the song Stop the World and Let
+Me Off</i>, expansion pulls in a passage about a different song called "Let Me" (DE 0.86) and the model copies its
+writers instead of Carl Belew. <b>The filter helped</b> for <i>who wrote There's a Guy Works Down the Chip Shop</i>: without
+it the model picks the Swedish translator named in one passage; with it, Kirsty MacColl. <b>The filter hurt</b> for
+<i>Fast &amp; Furious 8 release date in India</i>: two distractors say "April 14" in different words, so no answer has a
+majority, the tie goes to the top-ranked passage, which is a distractor, and the one passage with the correct date
+(April 12) is dropped.</p>
+
+<h2>7. Limitations and future work</h2>
+<ul>
+  <li><b>String-match labels undercount correct answers.</b> We hand-checked 50 random "wrong" answers from S1–S4: 4
+  (8%) are actually correct ("6" vs gold "six", "New York" vs "New York City", "Montesquieu" vs "Montesquieu in the
+  Enlightenment", a hyphenation mismatch), and a few more are partly right. A separate spot check on Day 4 found more such
+  cases ("NYU" vs "New York University"). Every setup uses the same rule, so comparisons between setups hold, but
+  absolute accuracies are lower bounds. In 2 of the 50 the model answered with document labels ("Document 1 and Document
+  2") instead of an answer, a formatting failure of the 3B model.</li>
+  <li><b>One model, one retriever, one dataset.</b> A 3B model may be more easily distracted than larger ones. Dense
+  retrieval, more LLMs and other datasets are natural next steps.</li>
+  <li><b>Sample size.</b> 300 questions for the pipelines and 200 for Baseline B; small effects (such as hard
+  distractors per question) are not significant at this size.</li>
+  <li><b>The correlation choice.</b> The paper's claim reproduces only under pooling, which we chose after seeing that it
+  matches the paper's four standard metrics. We report both.</li>
+  <li><b>A better filter.</b> Majority voting fails on ties (43% of decisions) and discards abstaining passages, which
+  are the harmless ones. Future work: break ties by UDCG or by the reranker score, keep low-DE passages, or train a
+  small classifier on DE to drop only high-DE irrelevant passages.</li>
+</ul>
+
+<h2>8. Conclusion</h2>
+<p>Better retrieval does mislead the LLM, but not by enough to make it worse overall. Query expansion and reranking both
+fill the context with stronger distractors (higher DE per irrelevant passage, fewer abstentions, more wrong answers
+from reranking), and nDCG cannot see this. Because Query2Doc also brings in many more relevant passages, its net effect
+on accuracy is clearly positive. A simple answer-agreement filter is the wrong fix: it keeps exactly the passages that
+make the model answer. UDCG captures distraction and, pooled over contexts, predicts answer correctness better than
+nDCG, as Trappolini et al. report.</p>
+
+<h2>9. Contributions</h2>
+<p><b>Kalp Chaniyara</b>: the LLM side. Project skeleton and shared code (<code>src/common.py</code>,
+<code>src/llm.py</code>), Baseline A and the question sample (scripts 01–02), Query2Doc and BM25 runs (03–04), passage
+scoring and RAG answers including the filtered and oracle setups (06–07), the Baseline B runs (09), the examples (11),
+this report and the README. <b>Zeel Dadhaniya</b>: the retrieval and evaluation side. Metrics and tests
+(<code>src/metrics.py</code>), the distractor filter (<code>src/filter.py</code>), cross-encoder reranking and the S1–S4
+contexts (05), evaluation tables and significance tests (08), the Baseline B correlation analysis (10), the figures (12)
+and the slides. Code and text were drafted with the help of an AI assistant (Claude); all runs, checks and design
+decisions were made and verified by the team.</p>
+
+<h2>References</h2>
+<ol class="refs">
+  <li>G. Trappolini et al. Redefining Retrieval Evaluation in the Era of LLMs. EACL 2026. arXiv:2510.21440. Code: github.com/GiovanniTRA/UDCG.</li>
+  <li>S. Amiraz, F. Cuconasu, S. Filice, Z. Karnin. The Distracting Effect: Understanding Irrelevant Passages in RAG. ACL 2025.</li>
+  <li>F. Cuconasu et al. The Power of Noise: Redefining Retrieval for RAG Systems. SIGIR 2024. arXiv:2401.14887.</li>
+  <li>L. Wang, N. Yang, F. Wei. Query2doc: Query Expansion with Large Language Models. EMNLP 2023. arXiv:2303.07678.</li>
+  <li>V. Karpukhin et al. Dense Passage Retrieval for Open-Domain Question Answering. EMNLP 2020. arXiv:2004.04906.</li>
+  <li>X. Ma et al. A Replication Study of Dense Passage Retriever. 2021. arXiv:2104.05740.</li>
+  <li>J. Lin et al. Pyserini: A Python Toolkit for Reproducible Information Retrieval Research. SIGIR 2021.</li>
+  <li>T. Kwiatkowski et al. Natural Questions: A Benchmark for Question Answering Research. TACL 2019.</li>
+  <li>N. Reimers, I. Gurevych. Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks. EMNLP 2019 (cross-encoder library).</li>
+</ol>
+
+</body>
+</html>
